@@ -1,0 +1,9 @@
+# Stop a turn that keeps repeating one tool call with identical arguments.
+# Install: dsh plugin add "github:anthony1x6000/dsh-loop-guard#main"
+# Defaults: block after 3 consecutive identical tool calls, ignoring wait/job
+# reads and bookkeeping tools, and normalizing numbered suffixes such as
+# probe-ul13 -> probe-ul# so a renamed probe file still counts as a repeat.
+- insert:
+    - id: loop-guard
+      name: 'dsh-loop-guard'
+      config: {}
