@@ -172,8 +172,29 @@ export async function findRepeatStreak(payload, settings) {
   return undefined
 }
 
+const IDLE_WAIT_REASON = 'Nothing is running: no other agent or background job can wake you. '
+  + 'Do not wait. Continue the work yourself, or end your turn and report.'
+
 /**
- * Install the guard's pre-step listener.
+ * Whether `wait_agent` can only time out. Unknown state counts as not idle.
+ * @param {object} ctx - plugin context providing `subagents` and `jobs`.
+ * @param {object} agent - calling agent.
+ */
+function isIdleWait(ctx, agent) {
+  const subagents = ctx.get('subagents')
+  const jobs = ctx.get('jobs')
+  if (agent === undefined || subagents === undefined || jobs === undefined) return false
+  if (agent.inbox.nextStep.length > 0) return false
+  if (jobs.list(agent.id).some(job => job.status === 'running' || job.status === 'stopping')) return false
+  const root = subagents.rootOf(agent)
+  const isRoot = root.id === agent.id
+  if (!isRoot && root.status === 'running') return false
+  // The capacity pool counts running subagents, including a calling subagent.
+  return subagents.capacityOf(agent).running <= (isRoot ? 0 : 1)
+}
+
+/**
+ * Install the guard's pre-step and idle-wait listeners.
  * @param {object} ctx - plugin context; the listener is scoped to it.
  * @param {unknown} [config] - validated by {@link normalizeConfig}.
  */
@@ -184,6 +205,18 @@ export function apply(ctx, config = {}) {
   const warn = (message) => {
     if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
   }
+
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    try {
+      if (exec.name === 'wait_agent' && isIdleWait(ctx, exec.agent)) {
+        return { kind: 'deny', reason: IDLE_WAIT_REASON }
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      warn(`loop-guard: allowed wait_agent after failing to inspect running work: ${detail}`)
+    }
+    return next()
+  })
 
   ctx.on('agent/pre-step', async (payload, next) => {
     try {

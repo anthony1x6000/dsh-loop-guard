@@ -44,6 +44,12 @@ loop ends the turn as `blocked`. The guard is stateless — it reads the recent
 durable log on each step — so a live install or resume still sees a run already
 in progress. If the log cannot be read, the guard fails open and logs a warning.
 
+## Waiting on nothing
+
+`wait_agent` blocks until input arrives, even when every subagent has finished.
+The guard denies it when no other agent or background job of the caller is
+running and no input is pending, and tells the model to continue or end its turn.
+
 ## Configuration
 
 ```yaml
@@ -52,7 +58,7 @@ in progress. If the log cannot be read, the guard fails open and logs a warning.
     maxRepeats: 3            # integer >= 2; consecutive identical calls that block the turn
     ignoreTools: [job_output, wait_agent, ask_user_question, todo_write, team_task_update, update_goal]
     normalizeNumbers: true   # treat identifier-attached digits (ul12/ul13) as the same
-    enabled: true            # false registers no listeners
+    enabled: true            # false registers no listeners, idle-wait guard included
 ```
 
 Invalid values fail at plugin load with a clear error.
@@ -67,8 +73,7 @@ Invalid values fail at plugin load with a clear error.
 - It applies to every agent, including subagents.
 - Only the last 256 session events are scanned per step; an established run
   still increments and blocks on its next call within that window.
-- No tools, no model-visible prompts, no extra model requests, no persistent
-  state.
+- No tools, no system prompts, no extra model requests, no persistent state.
 
 ## Develop
 
