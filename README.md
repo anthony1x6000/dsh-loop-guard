@@ -21,10 +21,14 @@ repository.
 
 ## When a turn is blocked
 
-Before each model request (`agent/pre-step`), the guard reads the recent tail
-of the session's durable log and counts consecutive `tool/call` events in the
-current turn:
+Before each model request (`agent/pre-step`) and whenever a `tool/call` event
+is appended (`session/event`), the guard reads the recent tail of the session's
+durable log and checks non-ignored calls in the current turn:
 
+- `maxRepeats` consecutive identical calls trigger immediately;
+- a trailing window of `2 * maxRepeats` calls with at most two distinct calls
+  where one repeats at least `maxRepeats` times also triggers, catching
+  interleaved loops (such as `date +%H:%M` mixed with `ToolSearch`);
 - the same tool name and canonically identical arguments count as the same
   call; argument key order is ignored and malformed argument JSON is compared
   as raw text;
@@ -35,14 +39,16 @@ current turn:
 - ignored tools (`job_output`, `wait_agent`, `ask_user_question`,
   `todo_write`, `team_task_update`, `update_goal` by default) neither count
   nor break a run;
-- a different call, a tool call from an earlier turn, or a direct human
-  `user/message` breaks the run.
+- a tool call from an earlier turn or a direct human `user/message` resets both
+  checks.
 
-When the run reaches `maxRepeats`, the guard logs a warning naming the session,
-turn, tool and repeat count, returns `reject` for the pre-step, and the agent
-loop ends the turn as `blocked`. The guard is stateless — it reads the recent
-durable log on each step — so a live install or resume still sees a run already
-in progress. If the log cannot be read, the guard fails open and logs a warning.
+On `agent/pre-step`, the guard returns `reject` so the turn ends as `blocked`
+with no further model request. On `session/event` (covering drivers like
+`dsh-claude-driver` that run a whole tool loop inside one DSH step), it cancels
+the live agent with a `hook` cause while preserving pending inbox items. The
+guard is stateless — it reads the recent durable log on each check — so a live
+install or resume still sees a run already in progress. If the log cannot be
+read, the guard fails open and logs a warning.
 
 ## Waiting on nothing
 
@@ -65,11 +71,12 @@ Invalid values fail at plugin load with a clear error.
 
 ## Limits
 
-- Only consecutive identical calls in one turn are caught. Alternating cycles
-  (A, B, A, B), near-identical arguments that differ outside identifier digits
-  and standalone numbers, and reasoning-only loops are not detected.
-- The guard ends the whole turn as `blocked` (no model request); it does not
-  ask the model to reconsider and does not resume the turn automatically.
+- Consecutive identical calls and two-call interleaved cycles in one turn are
+  caught. Cycles of three or more distinct calls, near-identical arguments that
+  differ outside identifier digits and standalone numbers, and reasoning-only
+  loops are not detected.
+- The guard stops the whole turn (no further model request); it does not ask
+  the model to reconsider and does not resume the turn automatically.
 - It applies to every agent, including subagents.
 - Only the last 256 session events are scanned per step; an established run
   still increments and blocks on its next call within that window.

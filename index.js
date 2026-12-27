@@ -27,6 +27,7 @@ export const DEFAULT_IGNORE_TOOLS = Object.freeze([
 export const SCAN_WINDOW = 256
 
 const MIN_MAX_REPEATS = 2
+const MAX_CYCLE_UNIQUE = 2
 
 /**
  * Validate and normalize the plugin row's config. Misconfiguration throws at
@@ -112,12 +113,12 @@ export function fingerprint(toolName, rawArguments, normalizeNumbers = true) {
 }
 
 /**
- * Count the trailing run of identical, non-ignored tool calls from the current
- * turn in the recent durable session log. Stops at a different call, an earlier
- * turn, or a direct human message.
+ * Count the trailing run of identical, non-ignored tool calls — or a small
+ * interleaved two-call cycle — from the current turn in the recent durable
+ * session log. Stops at an earlier turn or a direct human message.
  * @param {object} payload - `agent/pre-step` payload (`agent`, `messages`, `turn`).
  * @param {{ maxRepeats: number, ignoreTools: string[], normalizeNumbers: boolean }} settings
- * @returns {Promise<{ tool: string, count: number, fingerprint: string } | undefined>}
+ * @returns {Promise<{ tool: string, count: number, fingerprint: string, window?: number } | undefined>}
  */
 export async function findRepeatStreak(payload, settings) {
   if (payload === null || typeof payload !== 'object' || typeof payload.turn !== 'number') {
@@ -139,6 +140,10 @@ export async function findRepeatStreak(payload, settings) {
   }
 
   const ignored = new Set(settings.ignoreTools)
+  const cycleWindow = settings.maxRepeats * 2
+  const counts = new Map()
+  let seen = 0
+  let streakOpen = true
   let lastFingerprint
   let lastTool
   let count = 0
@@ -156,20 +161,54 @@ export async function findRepeatStreak(payload, settings) {
     if (ignored.has(data.name)) continue
 
     const nextFingerprint = fingerprint(data.name, data.arguments, settings.normalizeNumbers)
-    if (count === 0) {
-      lastFingerprint = nextFingerprint
-      lastTool = data.name
-      count = 1
-    } else if (nextFingerprint === lastFingerprint) {
-      count += 1
-    } else {
-      break
+    if (streakOpen) {
+      if (count === 0) {
+        lastFingerprint = nextFingerprint
+        lastTool = data.name
+        count = 1
+      } else if (nextFingerprint === lastFingerprint) {
+        count += 1
+      } else {
+        streakOpen = false
+      }
+      if (streakOpen && count >= settings.maxRepeats) {
+        return { tool: lastTool, count, fingerprint: lastFingerprint }
+      }
     }
-    if (count >= settings.maxRepeats) {
-      return { tool: lastTool, count, fingerprint: lastFingerprint }
+
+    const entry = counts.get(nextFingerprint)
+    if (entry === undefined) {
+      counts.set(nextFingerprint, { tool: data.name, count: 1 })
+    } else {
+      entry.count += 1
+    }
+    seen += 1
+    if (seen >= cycleWindow) break
+  }
+
+  if (seen === cycleWindow && counts.size <= MAX_CYCLE_UNIQUE) {
+    let bestFingerprint
+    let best
+    for (const [key, entry] of counts) {
+      if (best === undefined || entry.count > best.count) {
+        bestFingerprint = key
+        best = entry
+      }
+    }
+    if (best !== undefined && best.count >= settings.maxRepeats) {
+      return { tool: best.tool, count: best.count, fingerprint: bestFingerprint, window: seen }
     }
   }
   return undefined
+}
+
+function formatBlockMessage(turn, sessionId, streak) {
+  if (streak.window !== undefined) {
+    return `loop-guard: blocked turn ${turn} in session "${sessionId}" after `
+      + `${streak.count} identical ${streak.tool} calls in the last ${streak.window} calls`
+  }
+  return `loop-guard: blocked turn ${turn} in session "${sessionId}" after `
+    + `${streak.count} consecutive identical ${streak.tool} calls`
 }
 
 const IDLE_WAIT_REASON = 'Nothing is running: no other agent or background job can wake you. '
@@ -194,14 +233,15 @@ function isIdleWait(ctx, agent) {
 }
 
 /**
- * Install the guard's pre-step and idle-wait listeners.
- * @param {object} ctx - plugin context; the listener is scoped to it.
+ * Install the guard's pre-step, mid-turn, and idle-wait listeners.
+ * @param {object} ctx - plugin context; listeners are scoped to it.
  * @param {unknown} [config] - validated by {@link normalizeConfig}.
  */
 export function apply(ctx, config = {}) {
   const settings = normalizeConfig(config)
   if (!settings.enabled) return
 
+  const ignored = new Set(settings.ignoreTools)
   const warn = (message) => {
     if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
   }
@@ -218,6 +258,37 @@ export function apply(ctx, config = {}) {
     return next()
   })
 
+  // Drivers that run a whole tool loop inside one DSH step (such as
+  // dsh-claude-driver) never re-enter `agent/pre-step` mid-turn, so observe
+  // recorded `tool/call` events directly and cancel the running agent.
+  ctx.on('session/event', async (session, event) => {
+    try {
+      if (event?.type !== 'tool/call') return
+      const data = event.data
+      if (typeof data?.turn !== 'number' || typeof data?.name !== 'string') return
+      if (ignored.has(data.name)) return
+      const sessionId = session?.header?.id ?? session?.id
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return
+      const agent = typeof ctx?.get === 'function' ? ctx.get('agents')?.get?.(sessionId) : undefined
+      if (agent === undefined || agent.status !== 'running' || typeof agent.cancel !== 'function') return
+      const streak = await findRepeatStreak(
+        { agent: { id: sessionId, session }, turn: data.turn, messages: [] },
+        settings,
+      )
+      if (streak === undefined || agent.status !== 'running') return
+      const message = formatBlockMessage(data.turn, sessionId, streak)
+      warn(message)
+      queueMicrotask(() => {
+        if (agent.status === 'running') {
+          agent.cancel({ kind: 'hook', reason: message }, { keepInbox: true })
+        }
+      })
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      warn(`loop-guard: skipped mid-turn check after failing to inspect the session log: ${detail}`)
+    }
+  })
+
   ctx.on('agent/pre-step', async (payload, next) => {
     try {
       const streak = await findRepeatStreak(payload, settings)
@@ -226,8 +297,7 @@ export function apply(ctx, config = {}) {
           ?? payload?.agent?.session?.id
           ?? payload?.agent?.id
           ?? 'unknown'
-        warn(`loop-guard: blocked turn ${payload.turn} in session "${sessionId}" after `
-          + `${streak.count} consecutive identical ${streak.tool} calls`)
+        warn(formatBlockMessage(payload.turn, sessionId, streak))
         return { kind: 'reject' }
       }
     } catch (error) {
